@@ -1930,6 +1930,8 @@ class LauncherUi:
                  (("a", "alert_yes"), ("b", "alert_no"))),
         "KILL_CONFIRM": ("alert_kill_title", "alert_kill_text", "TEXT",
                          (("a", "alert_kill_launcher"), ("y", "alert_kill_desktop"), ("b", "alert_kill_cancel"))),
+        "RECONNECT": ("alert_reconnect_title", "alert_reconnect_text", "WARN",
+                      (("a", "alert_kill_cancel"), ("y", "alert_reconnect_close"))),
         "GAME_FAILED": ("alert_failed_title", "alert_failed_text", "WARN", (("a", "alert_ok"),)),
         "CONFIRM": ("alert_confirm_title", "alert_confirm_text", "TEXT",
                     (("a", "alert_yes"), ("b", "alert_no"))),
@@ -1940,7 +1942,7 @@ class LauncherUi:
 
     def show_alert(self, mode, buttons=None, lines=(), name=None, title=None, text=None):
         """
-        Modal dialog: "LAUNCH", "EXIT", "KILL_CONFIRM", "GAME_FAILED" or "CONFIRM".
+        Modal dialog: one of ALERTS.
 
         Args:
             buttons (tuple | None): ((glyph, label key), ...) instead of the mode's own.
@@ -1967,7 +1969,8 @@ class LauncherUi:
 
     def set_alert_detail(self, rows):
         """
-        Live "held buttons" lines under the close menu's choices.
+        Live "held buttons" lines under the close menu's choices; under the
+        "reconnect" screen the same cells say whose controller is back.
 
         Args:
             rows (list[tuple]): (label, color, held) per player; held is a
@@ -1990,7 +1993,7 @@ class LauncherUi:
         shade = self.photo(("overlay", self.width, self.height),
                            lambda: Image.new("RGBA", (self.width, self.height), COLOR["OVERLAY"]))
         c.create_image(0, 0, image=shade, anchor="nw", tags="alert")
-        detail = self.alert_detail if mode == "KILL_CONFIRM" else None
+        detail = self.alert_detail if mode in ("KILL_CONFIRM", "RECONNECT") else None
         per_row = 4
         rows = (len(detail) + per_row - 1) // per_row if detail else 0
         lines = self.alert_lines
@@ -2013,22 +2016,26 @@ class LauncherUi:
         self.rich(cx, top + self.px(205) + extra, markup, 18 if len(buttons) <= 3 else 16, COLOR["TEXT"],
                   anchor="center", tags="alert")
         if rows:
-            self._draw_held(detail, cx - w // 2, top + self.px(262) + extra, w, per_row)
+            self._draw_held(detail, cx - w // 2, top + self.px(262) + extra, w, per_row, mode == "RECONNECT")
         c.tag_raise("alert")
         c.tag_raise("toast")                    # e.g. the close menu's "this controller is P2"
         c.tag_raise("fade")
         c.tag_raise("dim")
 
-    def _draw_held(self, detail, left, y, width, per_row):
-        """The held-buttons report: a caption, then "P1 [a] [lb]" cells, four per line."""
+    def _draw_held(self, detail, left, y, width, per_row, connections=False):
+        """
+        The held-buttons report: a caption, then "P1 [a] [lb]" cells, four per
+        line. connections: only who is connected, not what they hold.
+        """
         c = self.canvas
         pad = self.px(40)
         c.create_line(left + pad, y - self.px(18), left + width - pad, y - self.px(18),
                       fill=COLOR["LINE"], width=max(1, self.px(1)), tags="alert")
-        c.create_text(left + pad, y, text=t("held_title"), anchor="w", fill=COLOR["TEXT_FAINT"],
-                      font=self.font(12, False), tags="alert")
-        self.rich(left + width - pad, y, f"[ls] {t('hint_whoami')}", 13, COLOR["TEXT_DIM"],
-                  anchor="e", tags="alert")
+        c.create_text(left + pad, y, text=t("reconnect_players" if connections else "held_title"), anchor="w",
+                      fill=COLOR["TEXT_FAINT"], font=self.font(12, False), tags="alert")
+        if not connections:
+            self.rich(left + width - pad, y, f"[ls] {t('hint_whoami')}", 13, COLOR["TEXT_DIM"],
+                      anchor="e", tags="alert")
         cell = (width - 2 * pad) // per_row
         label_font = self.font(14)
         for i, (label, color, held) in enumerate(detail):
@@ -2038,6 +2045,9 @@ class LauncherUi:
             x = c.bbox(item)[2] + self.px(6)
             if held is None:
                 c.create_text(x, row_y, text=t("held_disconnected"), anchor="w", fill=COLOR["BAD"],
+                              font=self.font(12, False), tags="alert")
+            elif connections:
+                c.create_text(x, row_y, text=t("reconnect_back"), anchor="w", fill=COLOR["OK"],
                               font=self.font(12, False), tags="alert")
             elif held:
                 self.rich(x, row_y, "".join(f"[{name}]" for name in held), 13, COLOR["TEXT"],

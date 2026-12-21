@@ -10,12 +10,20 @@ on a background thread, at most once a day.
 and, asked from the settings, installs it (Updater): the release's exe is
 downloaded next to the running one, checked against the SHA-256 GitHub
 publishes for it, swapped in (a running exe can be renamed on Windows,
-not overwritten) and started; the old one is deleted at the next start.
+not overwritten) and started. The old one stays next to it as <exe>.old
+until the next update, to go back to.
 
     updater = Updater(23, sys.executable)
     updater.start()
     updater.state       # "downloading" (updater.progress 0-1), "ready", "failed" (updater.error)
     updater.install()   # once ready: the new exe in place, the old one kept as <exe>.old
+
+    rollback(exe)       # <exe>.old back in place, the newer one kept as <exe>.bad
+    undo_rollback(exe)  # ...and the other way round
+
+The running launcher starts the other build and stays until that one says
+it is up (StartCheck, report_started): if it does not, the exes are swapped
+back and the running launcher simply goes on.
 """
 
 import hashlib
@@ -52,7 +60,8 @@ class UpdateCheck:
         self._fetch = fetch or self._download
         state = settings.state or {}
         latest = state.get("update_latest") or 0
-        self.newer = latest if self.enabled and latest > build else None
+        self.skip = state.get("update_skip") or 0   # a build that did not work here: not offered again
+        self.newer = latest if self.enabled and latest > build and latest != self.skip else None
 
     @staticmethod
     def _download():
@@ -81,9 +90,23 @@ class UpdateCheck:
         if latest is None:
             return
         self.settings.save_state(update_checked=int(now), update_latest=latest)
-        if latest > self.build:
+        if latest > self.build and latest != self.skip:
             log("INFO", "Newer build available", latest)
             self.newer = latest
+
+    def run_asked(self):
+        """The user asked for the check: a build put aside before is offered again."""
+        if self.skip:
+            self.skip = 0
+            self.settings.save_state(update_skip=0)
+        self.run()
+
+    def skip_build(self, build):
+        """Do not offer `build` again by itself."""
+        self.skip = build
+        self.settings.save_state(update_skip=build)
+        if self.newer == build:
+            self.newer = None
 
 
 # ============================================================================
@@ -152,23 +175,115 @@ def install(exe, new):
     (Windows lets a running program be renamed, not overwritten), then the
     new one takes its name. On failure the old one is put back.
     """
-    old = exe + ".old"
-    cleanup_old(exe)
-    os.replace(exe, old)
+    return _swap_in(new, exe, exe + ".old")
+
+
+def _swap_in(new, exe, aside):
+    """exe -> aside (replacing it), new -> exe; as before when the second step fails. Returns aside."""
+    os.replace(exe, aside)
     try:
         os.replace(new, exe)
     except OSError:
-        os.replace(old, exe)
+        os.replace(aside, exe)
         raise
-    return old
+    return aside
 
 
-def cleanup_old(exe):
-    """Delete the <exe>.old an update left behind (it may still be running: then next time)."""
+def has_previous(exe):
+    """True if the build before the last update is still there to go back to."""
     try:
-        os.remove(exe + ".old")
+        return os.path.getsize(exe + ".old") >= MIN_EXE_BYTES
     except OSError:
-        pass
+        return False
+
+
+def rollback(exe):
+    """The previous build (<exe>.old) back in place of `exe`, which is kept as <exe>.bad."""
+    return _swap_in(exe + ".old", exe, exe + ".bad")
+
+
+def undo_rollback(exe):
+    """The other way round, when the previous build does not start either."""
+    return _swap_in(exe + ".bad", exe, exe + ".old")
+
+
+def cleanup(exe):
+    """
+    Delete what an update or a rollback left behind (a file still in use:
+    next time). <exe>.old stays: it is the build to go back to.
+    """
+    for suffix in (".bad", ".new", ".new.part", STARTED_SUFFIX):
+        try:
+            os.remove(exe + suffix)
+        except OSError:
+            pass
+
+
+# ============================================================================
+# DID THE OTHER BUILD START?
+# ============================================================================
+# The launcher that starts another build names a file in this variable; the
+# new one writes "ok" there once its window is up, or the error that stopped
+# it. Builds before 44 know nothing about it.
+STARTED_ENV = "EDEN_LAUNCHER_STARTED_FILE"
+STARTED_SUFFIX = ".started"
+START_TIMEOUT_S = 90.0          # a one-file exe unpacks itself first, with the antivirus watching
+QUIET_START_S = 15.0            # an older build that is still running after this long is up
+
+
+def started_file():
+    """The file this launcher must report its start in, or None. Asked once: the variable goes away."""
+    return os.environ.pop(STARTED_ENV, None)
+
+
+def report_started(path, error=None):
+    """Tell the launcher that started this one how it went."""
+    if not path:
+        return
+    try:
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(f"failed: {error}" if error else "ok")
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        log("WARNING", "Could not report the start", e)
+
+
+class StartCheck:
+    """
+    Watches a build just started. state(): "waiting", "ok" or "failed"
+    (then .error says why).
+
+    Args:
+        process (Popen): the build, started with STARTED_ENV = path.
+        reports (bool):  False for a build that may be too old to report.
+    """
+
+    def __init__(self, process, path, reports=True, clock=time.monotonic):
+        self.process, self.path, self.reports = process, path, reports
+        self._clock = clock
+        self._since = clock()
+        self.error = None
+
+    def state(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                text = f.read().strip()
+        except OSError:
+            text = ""
+        if text == "ok":
+            return "ok"
+        elapsed = self._clock() - self._since
+        if text:
+            self.error = text.split(":", 1)[-1].strip()
+        elif self.process.poll() is not None:
+            self.error = f"exit code {self.process.poll()}"
+        elif not self.reports and elapsed > QUIET_START_S:
+            return "ok"
+        elif elapsed > START_TIMEOUT_S:
+            self.error = f"no answer after {START_TIMEOUT_S:.0f} s"
+        else:
+            return "waiting"
+        return "failed"
 
 
 class Updater:

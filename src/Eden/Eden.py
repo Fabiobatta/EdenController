@@ -185,6 +185,11 @@ emulator_exe =
 ;   off  = never ask (recommended)
 ;   keep = leave Eden's setting alone
 confirm_close = off
+; Pause the game while the launcher's close menu is open, or while every
+; controller is gone (Eden's own "pause when in background" option):
+;   on   = pause it (recommended)
+;   keep = leave Eden's setting alone
+pause_in_menu = on
 
 ; More emulators of the Eden family for the same game list: one per line,
 ; any name = the emulator's exe or folder. Switch 2 games then start with
@@ -233,6 +238,12 @@ emulator_exe =
 ;   off  = non chiedere mai (consigliato)
 ;   keep = non toccare l'impostazione di Eden
 confirm_close = off
+; Mette in pausa il gioco mentre e' aperto il menu di chiusura del launcher,
+; o quando spariscono tutti i controller (e' l'opzione di Eden "metti in
+; pausa quando e' in background"):
+;   on   = metti in pausa (consigliato)
+;   keep = non toccare l'impostazione di Eden
+pause_in_menu = on
 
 ; Altri emulatori della famiglia Eden per la stessa lista di giochi: uno per
 ; riga, un nome qualsiasi = l'exe o la cartella dell'emulatore. I giochi
@@ -259,6 +270,7 @@ register({
         "opt_docked": "TV (docked) mode",
         "opt_controller_applet": "The games' own controllers window",
         "opt_confirm_close": "Ask before closing the emulator",
+        "opt_pause_in_menu": "Pause the game in the close menu",
         "opt_fullscreen": "Start games in fullscreen",
     },
     "it": {
@@ -274,6 +286,7 @@ register({
         "opt_docked": "Modalità TV (docked)",
         "opt_controller_applet": "Finestra dei controller dei giochi",
         "opt_confirm_close": "Chiedi conferma prima di chiudere l'emulatore",
+        "opt_pause_in_menu": "Pausa del gioco nel menu di chiusura",
         "opt_fullscreen": "Avvia i giochi a schermo intero",
     },
 })
@@ -315,6 +328,7 @@ class Eden(Emulator):
         ("docked", ("auto", "always", "never"), "auto"),
         ("controller_applet", ("off", "on", "keep"), "off"),
         ("confirm_close", ("off", "keep"), "off"),
+        ("pause_in_menu", ("on", "keep"), "on"),
         ("fullscreen", ("true", "false"), "true"),
     )
 
@@ -748,7 +762,8 @@ class Eden(Emulator):
         Config.write_input(self.config_path, assignments, hardware, self.profiles,
                            force_docked=force_docked, disable_controller_applet=disable_applet,
                            applet_scheme=scheme,
-                           never_confirm_stop=self._setting("confirm_close", "off").lower() == "off")
+                           never_confirm_stop=self._setting("confirm_close", "off").lower() == "off",
+                           pause_in_background=self._setting("pause_in_menu", "on").lower() == "on")
 
     def applet_scheme(self):
         """

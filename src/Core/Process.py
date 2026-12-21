@@ -103,7 +103,8 @@ def _job():
 # Variables PyInstaller's bootloader and its runtime hooks set for the
 # launcher itself; the emulator must not see them
 _FROZEN_VARS = ("TCL_LIBRARY", "TK_LIBRARY", "_MEIPASS2", "_PYI_APPLICATION_HOME_DIR",
-                "_PYI_ARCHIVE_FILE", "_PYI_PARENT_PROCESS_LEVEL", "_PYI_SPLASH_IPC")
+                "_PYI_ARCHIVE_FILE", "_PYI_PARENT_PROCESS_LEVEL", "_PYI_SPLASH_IPC",
+                "PYINSTALLER_RESET_ENVIRONMENT")
 _LIBRARY_PATHS = ("PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
 
 
@@ -203,7 +204,7 @@ def launch(cmd_args, env):
     return process
 
 
-def start_detached(command):
+def start_detached(command, extra_env=None):
     """
     Start a program on its own, outliving the launcher (the update restarts
     the launcher this way). The launcher's bundle is kept out of its
@@ -213,6 +214,7 @@ def start_detached(command):
     bundle_dir = getattr(sys, "_MEIPASS", None)
     env = clean_child_env(os.environ, bundle_dir)
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    env.update(extra_env or {})
     if sys.platform != "win32":
         return subprocess.Popen(command, env=env, start_new_session=True, cwd=os.path.dirname(command[0]) or None)
     if bundle_dir:
@@ -224,6 +226,20 @@ def start_detached(command):
     finally:
         if bundle_dir:
             _set_dll_directory(bundle_dir)
+
+
+def kill_tree(process):
+    """Kill a program and what it started (a one-file exe runs as two processes)."""
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], timeout=10,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
+        except Exception as e:
+            log("WARNING", "taskkill failed", e)
+    if process.poll() is None:
+        process.kill()
 
 
 # ============================================================================
@@ -476,6 +492,68 @@ def game_shown(process):
         return False
 
 
+# ============================================================================
+# WHO IS IN FRONT
+# ============================================================================
+# Eden pauses the game while another program has the keyboard and goes on
+# when it gets it back (its "pause when in background" option, which the
+# launcher turns on): so the close menu pauses a game by taking the front,
+# and the front must really go back to the emulator afterwards.
+def foreground_owner(process):
+    """
+    Whose window has the keyboard: "game" (the emulator's), "launcher",
+    "other", or "nobody"; None where it cannot be told (outside Windows).
+    """
+    if sys.platform != "win32" or process is None:
+        return None
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return "nobody"
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return "game" if pid.value == process.pid else "launcher" if pid.value == os.getpid() else "other"
+    except Exception:
+        return None
+
+
+def take_front(hwnd):
+    """
+    Give one of the launcher's own windows the keyboard and the front, also
+    while another program has them. Windows refuses that to a program in the
+    background after recent keyboard or mouse input; sharing the front
+    program's input queue for a moment is the usual way around it.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        from ctypes import wintypes
+        user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        front = user32.GetForegroundWindow()
+        if front == hwnd or user32.SetForegroundWindow(hwnd) and user32.GetForegroundWindow() == hwnd:
+            return True
+        mine = kernel32.GetCurrentThreadId()
+        theirs = user32.GetWindowThreadProcessId(front, None) if front else 0
+        if theirs and theirs != mine and user32.AttachThreadInput(mine, theirs, True):
+            try:
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                user32.AttachThreadInput(mine, theirs, False)
+        return user32.GetForegroundWindow() == hwnd
+    except Exception as e:
+        log("WARNING", "Could not take the front", e)
+        return False
+
+
 def bring_to_front(process):
     """Give the emulator's largest window the keyboard and the front (Windows)."""
     if sys.platform != "win32" or process is None:
@@ -483,13 +561,11 @@ def bring_to_front(process):
     try:
         from ctypes import wintypes
         user32 = ctypes.windll.user32
-        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
         user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         windows = [(hwnd, _window_size(user32, hwnd)) for hwnd, _t, owned in _process_windows(process.pid)
                    if not owned]
         if windows:
-            hwnd = max(windows, key=lambda item: item[1][0] * item[1][1])[0]
-            user32.SetForegroundWindow(hwnd)
+            take_front(max(windows, key=lambda item: item[1][0] * item[1][1])[0])
     except Exception as e:
         log("WARNING", "Could not bring the emulator to the front", e)
 

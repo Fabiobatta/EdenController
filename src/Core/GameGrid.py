@@ -403,8 +403,8 @@ class GameGrid:
             dark = Image.new("RGBA", tile.size, (0, 0, 0, 255))
             dark.putalpha(tile.getchannel("A"))
             tile = Image.blend(tile, dark, 0.62)
-        if game.get("players"):
-            self._draw_badge(tile, game["players"], badge, scale)
+        if game.get("players") or badge == "unknown":
+            self._draw_badge(tile, game.get("players"), badge, scale)
         if game.get("favorite"):
             self._draw_corner(tile, None, COLOR["GOLD"], scale, right=True)
         if game.get("custom_input"):
@@ -415,14 +415,14 @@ class GameGrid:
         """
         Players pill in the bottom-left corner: [people icon] 1-4, large
         enough to read from the couch, green / red against the players who
-        joined.
+        joined; "?" when nobody knows how many can play.
         """
         h = max(14, int(min(tile.size) * BADGE_H))
         margin = max(3, int(min(tile.size) * 0.06))
-        fill, text_color = BADGE[state]
+        fill, text_color = BADGE.get(state, BADGE["neutral"])
         font = Glyphs.font(h * 0.6)
-        label = str(players) if players <= 1 else f"1-{players}"
-        icon = Glyphs.people(1 if players <= 1 else 2, int(h * 0.62), "#%02X%02X%02X" % text_color)
+        label = "?" if not players else str(players) if players <= 1 else f"1-{players}"
+        icon = Glyphs.people(1 if players == 1 else 2, int(h * 0.62), "#%02X%02X%02X" % text_color)
         text_w = int(ImageDraw.Draw(tile).textlength(label, font=font))
         w = h // 3 + icon.width + h // 5 + text_w + h // 3
         pill = Glyphs.panel(w, h, h // 2, fill)
@@ -446,7 +446,10 @@ class GameGrid:
         tile.alpha_composite(icon, (x + (d - icon.width) // 2, y + (d - icon.height) // 2))
 
     def _key(self, game, shape):
-        return (game["path"], shape, badge_state(game.get("players"), self.players), game.get("players"),
+        # On the "for N players" tab a game without a player count says so
+        badge = "unknown" if self.filter_players and not game.get("players") else \
+            badge_state(game.get("players"), self.players)
+        return (game["path"], shape, badge, game.get("players"),
                 game.get("image"), game.get("cover"), bool(game.get("favorite")), bool(game.get("hidden")),
                 bool(game.get("custom_input")))
 
@@ -1004,6 +1007,8 @@ class GameGrid:
                 text += "   ·   " + (t("players_fit", n=self.players) if state == "ok" else
                                      t("players_too_many", max=players, n=self.players))
             x += self._chip(x, y, text, color, tags, icon, strong=True) + ui.px(10)
+        elif self.filter_players:
+            x += self._chip(x, y, t("players_unknown"), COLOR["TEXT"], tags, strong=True) + ui.px(10)
         seconds = selected.get("playtime") or 0
         if seconds >= 60:
             icon_h = ui.px(15)

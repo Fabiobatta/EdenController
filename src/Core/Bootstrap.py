@@ -67,6 +67,10 @@ def report_crash(name, where):
     except Exception:
         pass
     last_line = details.strip().splitlines()[-1] if details.strip() else ""
+    if _started_file:                           # the build before this one is waiting: it takes over again
+        from .Update import report_started
+        report_started(_started_file, last_line or where)
+        sys.exit(1)
     message = t("crash_text", error=last_line, path=path or "-")
     try:
         from tkinter import messagebox
@@ -88,8 +92,11 @@ def run(emulator):
     Args:
         emulator (Emulator): A fresh instance from an emulator package.
     """
+    global _started_file
     if os.environ.get(SELFTEST_ENV):
         sys.exit(selftest(emulator))
+    from .Update import started_file
+    _started_file = started_file()
     try:
         _run(emulator)
     except SystemExit:
@@ -99,6 +106,8 @@ def run(emulator):
 
 
 SELFTEST_ENV = "EDEN_LAUNCHER_SELFTEST"
+_started_file = None            # where the launcher that started this one wants to know how it went (Core/Update.py)
+STARTED_AFTER_MS = 1500         # the window has been up and running this long: it works
 
 
 def selftest(emulator):
@@ -149,8 +158,8 @@ def _run(emulator):
     log("INFO", "Executable", emulator.exe)
     log("INFO", "Settings", emulator.settings.path)
     if getattr(sys, "frozen", False):
-        from .Update import cleanup_old
-        cleanup_old(sys.executable)             # what an update left behind
+        from .Update import cleanup
+        cleanup(sys.executable)                 # what an update left behind
     log("INFO", "Language", language)
 
     # 3. Version, SDL backend choice, environment (before SDL is imported)
@@ -178,6 +187,10 @@ def _run(emulator):
     emulator.profiles = emulator.load_profiles()
 
     LauncherApp(root, emulator, sdl)
+    emulator.settings.keep_state()              # the state read fine: keep a copy of it
+    if _started_file:
+        from .Update import report_started
+        root.after(STARTED_AFTER_MS, report_started, _started_file)
     fine_timers(True)
     try:
         root.mainloop()

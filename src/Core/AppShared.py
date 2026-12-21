@@ -28,7 +28,13 @@ SPLASH_MS = 1700            # the "let's go" screen before a game starts (its la
 SPLASH_LAUNCH_MS = 1100     # ...when it stays until the game is on screen: the emulator starts sooner
 LOADING_POLL_S = 0.25       # how often the emulator's windows are looked at while the game loads
 LOADING_MAX_S = 150         # the launch screen gives way after this long, loaded or not
-CLOSE_TIMEOUT_S = 5.0       # the emulator gets this long to close by itself
+CLOSE_TIMEOUT_S = 8.0       # the emulator gets this long to close by itself (Eden itself waits up to 5 s for
+                            # a game that is saving; Sunshine / Vibeshine end the launcher after 10)
+CLOSE_ASK_AGAIN_S = 1.2     # the host closing the launcher asks the emulator too: ask again only after this
+SESSION_SAVE_S = 120        # play time is noted this often during a game, in case the PC goes off
+PADS_GONE_S = 2.5           # in a game, every controller gone for this long: the stream dropped
+RELEASE_MAX_S = 0.8         # back to the game once the buttons are released, at most this much later
+SEAT_PULSE_DELAY_MS = 420   # swapping places: the pulses wait for the last of several quick presses
 QUICK_EXIT_S = 20           # an emulator gone this soon after a launch...
 INSTANT_EXIT_S = 5          # ...is reported if it failed, or closed sooner than this
 IDLE_DIM_CHOICES = ("0", "2", "5", "10", "20")
@@ -84,6 +90,32 @@ def match_reconnects(waiting, free_pads):
             pairs.append((slot, pad))
             pads.remove(pad)
     return pairs
+
+
+def match_last_players(last, pads):
+    """
+    Which connected pad takes which seat of the last session: the same
+    device first, then the same model, then any other pad, in the order
+    they connected.
+
+    Args:
+        last (list[dict]): the seats, Player 1 first ("path", "guid").
+        pads (list[dict]): the connected pads ("path", "guid").
+
+    Returns:
+        list[dict | None]: a pad per seat, None when there is none left.
+    """
+    seats, left = [None] * len(last), list(pads)
+    same = (lambda seat, pad: pad["path"] == seat.get("path") and pad["guid"] == seat.get("guid"),
+            lambda seat, pad: pad["guid"] == seat.get("guid"),
+            lambda seat, pad: True)
+    for fits in same:
+        for i, seat in enumerate(last):
+            pad = next((p for p in left if fits(seat, p)), None) if seats[i] is None else None
+            if pad:
+                seats[i] = pad
+                left.remove(pad)
+    return seats
 
 
 def _int(text, default):

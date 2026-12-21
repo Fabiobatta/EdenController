@@ -8,6 +8,8 @@ dicts, no UI.
     continue    on the "All" tab, the games played lately come first, in a
                 row of their own ("Continue playing"), and then every game
                 in the chosen order - the same game can be in both
+    for N       the games everyone who joined can play together, then the
+                ones whose player count is not known
     snapshot    the list of games of the last scan, kept so the grid can be
                 shown at once on the next start while the folders are
                 scanned again in the background
@@ -64,7 +66,9 @@ def tab_games(games, tab, joined, show_hidden=False, now=None, continue_row=True
     if tab == "recent":
         return sorted((g for g in shown if g.get("last_played")), key=lambda g: -g["last_played"]), 0
     if tab == "players":
-        return [g for g in shown if (g.get("players") or 0) >= joined], 0
+        # The games nobody knows the player count of may fit too: last, and marked "?" in the grid
+        return ([g for g in shown if (g.get("players") or 0) >= joined]
+                + [g for g in shown if not g.get("players")]), 0
     if tab == "nx2":
         return [g for g in shown if g.get("nx2")], 0
     if not continue_row or len(shown) < CONTINUE_MIN_GAMES:

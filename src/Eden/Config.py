@@ -475,6 +475,18 @@ def confirm_stop_values():
     }
 
 
+def pause_in_background_values():
+    """
+    [UI] keys for UISettings::pause_when_in_background, default false: the
+    game pauses while another window has the keyboard - the launcher's close
+    menu - and goes on when Eden's gets it back (OnAppFocusStateChanged).
+    """
+    return {
+        "pauseWhenInBackground\\default": "false",
+        "pauseWhenInBackground": "true",
+    }
+
+
 def custom_input_titles(config_dir):
     """
     Title IDs of the games whose per-game configuration (config/custom/
@@ -551,7 +563,8 @@ def controller_applet_mode_values(disabled, current):
 
 
 def write_input(config_file, assignments, hardware, profiles, force_docked=False,
-                disable_controller_applet=None, applet_scheme=APPLET_UI, never_confirm_stop=False):
+                disable_controller_applet=None, applet_scheme=APPLET_UI, never_confirm_stop=False,
+                pause_in_background=False):
     """
     Rewrite the player_N_* keys of qt-config.ini for this launch.
 
@@ -567,6 +580,8 @@ def write_input(config_file, assignments, hardware, profiles, force_docked=False
                              build reads (Eden.applet_scheme() finds out).
         never_confirm_stop (bool): Also turn off the "are you sure you want
                              to close?" dialog (confirm_stop_values).
+        pause_in_background (bool): Also make Eden pause the game while its
+                             window is not in front (pause_in_background_values).
     """
     if not assignments:
         log("INFO", "No controllers assigned - leaving qt-config.ini untouched")
@@ -606,6 +621,8 @@ def write_input(config_file, assignments, hardware, profiles, force_docked=False
             + f" ({applet_scheme})")
     if never_confirm_stop:
         ini.set_many(UI_SECTION, confirm_stop_values())
+    if pause_in_background:
+        ini.set_many(UI_SECTION, pause_in_background_values())
     keep_original(config_file)
     try:
         os.makedirs(os.path.dirname(config_file), exist_ok=True)

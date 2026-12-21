@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from .Backup import backup_saves, list_backups, restore
+from .Backup import SafetyCopyError, list_backups, restore_safely
 from .Build import BUILD
 from .I18n import STRINGS, last_played_label, players_label, playtime_label, set_language, t
 from .Log import log
@@ -18,8 +18,8 @@ from .Settings import LAUNCHER_SECTION
 from .Sound import Sounds
 from .Theme import ACCENT_NAMES, THEME_NAMES
 from .Ui import COLOR, SPLIT_MODES, split_mode
-from .Process import can_watch_windows, start_detached
-from .Update import Updater
+from .Process import can_watch_windows, kill_tree, start_detached
+from .Update import (STARTED_ENV, STARTED_SUFFIX, StartCheck, Updater, has_previous, rollback, undo_rollback)
 from .AppShared import IDLE_DIM_CHOICES, SORT_MODES
 
 
@@ -165,6 +165,8 @@ class MenusMixin:
                          "action": self._ask_update})
         elif BUILD > 0:
             rows.append({"label": t("upd_check_now"), "action": self._check_updates_now})
+        if self.can_self_update() and has_previous(sys.executable):
+            rows.append({"label": self._rollback_label(), "action": self._ask_rollback})
         rows.append({"label": t("settings_version", version=self._version_text()), "kind": "info"})
         return rows
 
@@ -180,7 +182,7 @@ class MenusMixin:
         if self._update_check:
             return
         self.ui.show_toast(t("upd_checking"), COLOR["ACCENT"])
-        self._update_check = threading.Thread(target=self.update.run, name="update-check", daemon=True)
+        self._update_check = threading.Thread(target=self.update.run_asked, name="update-check", daemon=True)
         self._update_check.start()
 
     def _ask_update(self):
@@ -213,6 +215,9 @@ class MenusMixin:
                 self.ui.show_toast(t("upd_latest"), COLOR["OK"])
             if self.mode == "MENU":
                 self.menu.refresh()
+        if self._handover:
+            self._watch_handover()
+            return
         updater = self._updater
         if not updater:
             return
@@ -225,23 +230,102 @@ class MenusMixin:
             self._updater = None
             try:
                 updater.install()
-                start_detached([updater.exe] + sys.argv[1:])
             except Exception as e:
                 log("EXCEPTION", "Could not install the update", e)
-                self._update_failed(updater.build, str(e))
+                self._update_failed(str(e))
                 return
-            log("INFO", "Update installed - restarting", f"build {updater.build}")
-            self.ui.show_alert("BUSY", title=t("upd_title", n=updater.build), text=t("upd_restarting"))
-            self.root.update()
-            self.quit()
+            self.emu.settings.save_state(previous_build=BUILD)
+            self._start_other_build(updater.build, t("upd_title", n=updater.build), undo=rollback, skip=True)
         elif updater.state == "failed":
             self._updater = None
-            self._update_failed(updater.build, updater.error)
+            self._update_failed(updater.error)
 
-    def _update_failed(self, build, error):
+    def _update_failed(self, error, text=None):
         self.sounds.play("error")
         self._alert_then = None
-        self.ui.show_alert("GAME_FAILED", title=t("upd_failed"), text=t("upd_failed_text"), lines=[error or "?"])
+        self.ui.show_alert("GAME_FAILED", title=t("upd_failed"), text=text or t("upd_failed_text"),
+                           lines=[error or "?"])
+
+    def _start_other_build(self, build, title, undo, skip):
+        """
+        Another exe is in place: start it and wait here until it is up
+        (_watch_handover). From now on the settings and the state are its own.
+
+        Args:
+            undo (callable): undo(exe) puts this build's exe back.
+            skip (bool):     do not offer that build again if it does not start.
+        """
+        exe = sys.executable
+        flag = exe + STARTED_SUFFIX
+        try:
+            if os.path.exists(flag):
+                os.remove(flag)
+            process = start_detached([exe] + sys.argv[1:], {STARTED_ENV: flag})
+        except Exception as e:
+            log("EXCEPTION", "Could not start the other build", e)
+            self._put_back(undo)
+            self._update_failed(str(e))
+            return
+        log("INFO", "Another build is starting", build or "the previous one")
+        self.emu.settings.read_only = True
+        # Only an update is known to report its start: the previous build may be too old for it
+        self._handover = {"build": build, "check": StartCheck(process, flag, reports=skip), "undo": undo,
+                          "skip": skip}
+        self.ui.show_alert("BUSY", title=title, text=t("upd_starting"))
+
+    def _watch_handover(self):
+        handover = self._handover
+        check = handover["check"]
+        state = check.state()
+        if state == "waiting":
+            return
+        self._handover = None
+        if state == "ok":
+            log("INFO", "The other build is up")
+            try:
+                os.remove(check.path)
+            except OSError:
+                pass
+            self.quit()
+            return
+        log("ERROR", "The other build did not start", check.error)
+        kill_tree(check.process)
+        self.emu.settings.read_only = False
+        self._put_back(handover["undo"])
+        if handover["skip"]:
+            self.update.skip_build(handover["build"])
+            self._set_brand()
+        self._update_failed(check.error, t("upd_did_not_start", n=handover["build"] or "?"))
+
+    @staticmethod
+    def _put_back(undo):
+        """This build's exe under its own name again; the launcher goes on even if that fails."""
+        try:
+            undo(sys.executable)
+        except OSError as e:
+            log("EXCEPTION", "Could not put this build back", e)
+
+    def _rollback_label(self):
+        build = (self.emu.settings.state or {}).get("previous_build")
+        return t("upd_rollback_n", n=build) if build else t("upd_rollback")
+
+    def _ask_rollback(self):
+        self.confirm(self._rollback_label(), t("upd_rollback_text"), self._rollback,
+                     buttons=(("a", "upd_rollback_go"), ("b", "alert_back")))
+
+    def _rollback(self):
+        """Back to the build before the last update, which is not offered again by itself."""
+        title, build = self._rollback_label(), (self.emu.settings.state or {}).get("previous_build")
+        self.menu.close()
+        self._after_menu()
+        try:
+            rollback(sys.executable)
+        except OSError as e:
+            log("EXCEPTION", "Could not go back to the previous build", e)
+            self._update_failed(str(e))
+            return
+        self.update.skip_build(BUILD)
+        self._start_other_build(build, title, undo=undo_rollback, skip=False)
 
     # ------------------------------------------------------------------
     # The health check (Settings > Check)
@@ -621,17 +705,24 @@ class MenusMixin:
             self.sounds.play("error")
             self.ui.show_toast(t("restore_failed"))
             return
-        try:
-            # The saves about to be replaced are kept as one more backup
-            # (never at the cost of an older one)
-            backup_saves(game, root, folders, self.backup_dir,
-                         keep=len(list_backups(game, self.backup_dir)) + 1)
-            restore(backup["path"], root, folders)
-        except Exception as e:
-            log("EXCEPTION", "Restore failed", e)
-            self.sounds.play("error")
-            self.ui.show_toast(t("restore_failed"))
-            return
-        self.sounds.play("win")
-        self.ui.show_toast(t("restore_done"), COLOR["OK"])
-        self.menu.refresh()
+
+        def work():
+            return restore_safely(game, backup["path"], root, folders, self.backup_dir)
+
+        def done(_count, error):
+            self.ui.close_alert()
+            if isinstance(error, SafetyCopyError):
+                self.sounds.play("error")
+                self._alert_then = None
+                self.ui.show_alert("GAME_FAILED", title=t("restore_stopped_title"), text=t("restore_stopped_text"),
+                                   lines=[str(error)])
+            elif error:
+                self.sounds.play("error")
+                self.ui.show_toast(t("restore_failed"))
+            else:
+                self.sounds.play("win")
+                self.ui.show_toast(t("restore_done"), COLOR["OK"])
+            if self.mode == "MENU":
+                self.menu.refresh()
+        self.ui.show_alert("BUSY", title=t("gm_restore"), text=t("restore_busy"))
+        self.saves.submit(work, done)

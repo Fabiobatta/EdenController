@@ -15,8 +15,8 @@ from .I18n import playtime_label, t
 from .Log import log
 from .Roulette import pick_candidates
 from .Ui import COLOR, player_color
-from .AppShared import (MIN_SESSION_S, NAV_REPEAT_DELAY, NAV_REPEAT_RATE, STICK_THRESHOLD, TICK_RUMBLE,
-                        TRIGGER_PRESSED, WIN_RUMBLE)
+from .AppShared import (MIN_SESSION_S, NAV_REPEAT_DELAY, NAV_REPEAT_RATE, SESSION_SAVE_S, STICK_THRESHOLD,
+                        TICK_RUMBLE, TRIGGER_PRESSED, WIN_RUMBLE)
 
 
 class LibraryMixin:
@@ -198,8 +198,9 @@ class LibraryMixin:
 
     def start_session(self, game, from_roulette=False):
         key = self.game_key(game)
+        # "away": seconds that are not play time (the close menu, the stream gone)
         self.session = {"key": key, "start": time.monotonic(), "game": game, "epoch": time.time(),
-                        "players": len(self.assignments)}
+                        "players": len(self.assignments), "away": 0.0, "noted": 0}
         played = dict(self.emu.settings.state.get("play") or {})
         seconds = (list(played.get(key) or []) + [0])[0]
         played[key] = [seconds, int(time.time())]
@@ -207,27 +208,71 @@ class LibraryMixin:
         self.trophy_queue += self.achievements.game_started(game, key, len(self.assignments), from_roulette)
 
     def end_session(self):
-        """The game closed (or was killed): add its play time."""
-        session, self.session = self.session, None
+        """The game closed (or was killed): add its play time, back up its saves."""
+        session = self.session
         if not session:
             return
-        elapsed = int(time.monotonic() - session["start"])
+        elapsed = self._session_seconds()
+        self.session = None
+        self.back_up(session["game"])
         if elapsed < MIN_SESSION_S:
+            self.emu.settings.save_state(running=None)
             return
-        played = dict(self.emu.settings.state.get("play") or {})
-        seconds, last = (list(played.get(session["key"]) or []) + [0, int(time.time())])[:2]
-        played[session["key"]] = [seconds + elapsed, last]
-        sessions = Stats.add_session(self.emu.settings.state.get("sessions"), session["key"],
-                                     session["game"]["title"], session.get("epoch", time.time() - elapsed),
-                                     elapsed, session.get("players", 0))
-        self.emu.settings.save_state(play=played, sessions=sessions)
-        log("INFO", "Play time", f"{session['key']}: +{elapsed // 60} min")
+        self._add_play(session["key"], session["game"]["title"], session.get("epoch", time.time() - elapsed),
+                       elapsed, session.get("players", 0))
+        self.emu.settings.keep_state()
         self.trophy_queue += self.achievements.game_ended(session["game"], session["key"], elapsed)
         if self.games:
             self.order_games()                  # "recent" / "most played" may have changed
             if session["game"] in self.games:
                 self.game_index = self.games.index(session["game"])
             self.shown_games = []               # rebuilt by show_games(), selection kept
+
+    def _session_seconds(self):
+        """Play time of the running game so far, without the time spent away from it."""
+        away = self.session.get("away", 0.0)
+        if self._away_since is not None:
+            away += time.monotonic() - self._away_since
+        return max(0, int(time.monotonic() - self.session["start"] - away))
+
+    def _add_play(self, key, title, epoch, seconds, players):
+        """`seconds` more of a game, in the totals and among the sessions."""
+        state = self.emu.settings.state
+        played = dict(state.get("play") or {})
+        before, last = (list(played.get(key) or []) + [0, int(time.time())])[:2]
+        played[key] = [before + seconds, last]
+        sessions = Stats.add_session(state.get("sessions"), key, title, epoch, seconds, players)
+        self.emu.settings.save_state(play=played, sessions=sessions, running=None)
+        log("INFO", "Play time", f"{key}: +{seconds // 60} min")
+
+    def note_session(self):
+        """
+        During a game, every SESSION_SAVE_S: how long it has been going on.
+        recover_session() adds it if the launcher never gets to end_session()
+        (a power cut, the host ending everything).
+        """
+        seconds = self._session_seconds() if self.session else 0
+        if seconds < MIN_SESSION_S or seconds - self.session["noted"] < SESSION_SAVE_S:
+            return
+        session = self.session
+        session["noted"] = seconds
+        self.emu.settings.save_state(running={
+            "key": session["key"], "title": session["game"]["title"], "start": int(session["epoch"]),
+            "seconds": seconds, "players": session["players"]})
+        self.emu.settings.keep_state()
+
+    def recover_session(self):
+        """At the start: the play time of a game that was still running when the launcher was stopped."""
+        running = (self.emu.settings.state or {}).get("running")
+        if not running:
+            return
+        try:
+            self._add_play(str(running["key"]), str(running["title"]), float(running["start"]),
+                           int(running["seconds"]), int(running.get("players") or 0))
+            log("INFO", "The last game was cut short - its play time is kept", running["title"])
+        except (KeyError, TypeError, ValueError) as e:
+            log("WARNING", "Unreadable entry of the last game", e)
+            self.emu.settings.save_state(running=None)
 
     def toggle_favorite(self):
         if not self.shown_games:

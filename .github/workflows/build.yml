@@ -112,6 +112,39 @@ jobs:
         if not delivered or code != 0:
             print("::warning::request_close did not close the test window (delivered=%s, exit=%s)" % (delivered, code))
 
+    # Handing the front (the keyboard) to the emulator and back, which is
+    # what pauses and resumes a game. A warning only, for the same reason.
+    - name: Smoke-test handing over the front (Windows)
+      if: runner.os == 'Windows'
+      shell: python
+      run: |
+        import subprocess, sys, time
+        import tkinter as tk
+        sys.path.insert(0, "src")
+        from Core.Process import bring_to_front, foreground_owner, take_front
+        child = subprocess.Popen([sys.executable, "-c",
+            "import tkinter as tk, os; r = tk.Tk(); r.geometry('800x600'); r.after(30000, lambda: os._exit(7)); r.mainloop()"])
+        time.sleep(4)
+        root = tk.Tk()
+        root.geometry("400x300")
+        seen = []
+        def step(action):
+            action()
+            for _ in range(10):
+                root.update()
+                time.sleep(0.05)
+            seen.append(foreground_owner(child))
+        mine = lambda: take_front(int(root.wm_frame(), 16))
+        game = lambda: bring_to_front(child)
+        for action in (mine, game, mine, game):
+            step(action)
+        root.withdraw()
+        step(game)
+        child.kill()
+        print("in front:", seen)
+        if seen != ["launcher", "game", "launcher", "game", "game"]:
+            print("::warning::the front did not change hands as expected: %s" % seen)
+
     # The runner usually has no sound card: this proves the winmm calls are
     # well formed (a bad ctypes argument raises TypeError/ArgumentError, a
     # missing device only an OSError the launcher falls back from)

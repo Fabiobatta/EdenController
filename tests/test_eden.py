@@ -237,6 +237,14 @@ class WriteTests(unittest.TestCase):
         with open(backup, encoding="utf-8", newline="") as f:
             self.assertEqual(f.read(), QT_CONFIG)             # never overwritten
 
+    def test_eden_pauses_only_when_asked_to(self):
+        hw = hardware(("p1", RAW_GUID))
+        Config.write_input(self.path, self.assignments("p1"), hw, self.profiles)
+        self.assertNotIn("pauseWhenInBackground", IniFile.load(self.path).items("UI"))
+        Config.write_input(self.path, self.assignments("p1"), hw, self.profiles, pause_in_background=True)
+        ui = IniFile.load(self.path).items("UI")
+        self.assertEqual((ui["pauseWhenInBackground"], ui["pauseWhenInBackground\\default"]), ("true", "false"))
+
     def test_players_follow_assignment_order_not_connection_order(self):
         # Pads connected as p1, p2, p3 but the players picked p3 then p1
         hw = hardware(("p1", RAW_GUID), ("p2", RAW_GUID), ("p3", RAW_GUID))
@@ -1288,7 +1296,8 @@ class ReconnectTests(unittest.TestCase):
         from Core.App import LauncherApp
         app = LauncherApp.__new__(LauncherApp)
         toasts, confirmed = [], []
-        app.ui = types.SimpleNamespace(set_pads=lambda n: None, show_toast=lambda m, c=None: toasts.append(m))
+        app.ui = types.SimpleNamespace(set_pads=lambda n: None, show_toast=lambda m, c=None: toasts.append(m),
+                                       alert_mode=None)
         app.toasts, app.confirmed = toasts, confirmed
         app.confirm_player_number = lambda instance_id, n: confirmed.append((instance_id, n))
         app.refresh_grid = app.update_hints = lambda: None
@@ -2042,7 +2051,8 @@ class SeatTests(unittest.TestCase):
         app.pads = {i: {"path": f"XInput#{i}", "ctrl": i} for i in range(4)}
         app.assignments = [{"path": f"XInput#{i}", "name": f"Pad {i}", "is_editing": False}
                            for i in range(players)]
-        app.confirm_player_number = lambda iid, n, sound=True, in_game=False: app.pulses.append((iid, n, sound))
+        app.confirm_player_number = lambda iid, n, sound=True, in_game=False, delay_ms=0: \
+            app.pulses.append((iid, n, sound))
         app._whoami_until = {}
         app.mode, app.process, app.rumble_enabled = "PLAYERS", None, False
         return app, state
@@ -2304,7 +2314,7 @@ class SelfUpdateTests(unittest.TestCase):
                 self.assertFalse(os.path.exists(dest + ".part"))
 
     def test_install_swaps_and_cleans_up(self):
-        from Core.Update import cleanup_old, install
+        from Core.Update import cleanup, install, rollback, undo_rollback
         with tempfile.TemporaryDirectory() as tmp:
             exe, new = os.path.join(tmp, "EdenLauncher.exe"), os.path.join(tmp, "EdenLauncher.exe.new")
             with open(exe, "w") as f:
@@ -2317,9 +2327,23 @@ class SelfUpdateTests(unittest.TestCase):
             with open(old) as f:
                 self.assertEqual(f.read(), "old")
             self.assertFalse(os.path.exists(new))
-            cleanup_old(exe)
-            self.assertFalse(os.path.exists(old))
-            cleanup_old(exe)                                    # nothing left: no error
+            cleanup(exe)
+            self.assertTrue(os.path.exists(old))                # the build to go back to stays
+
+            def content(path):
+                with open(path) as f:
+                    return f.read()
+            bad = rollback(exe)
+            self.assertEqual((content(exe), content(bad), os.path.exists(old)), ("old", "new", False))
+            undo_rollback(exe)
+            self.assertEqual((content(exe), content(old), os.path.exists(bad)), ("new", "old", False))
+            rollback(exe)
+            cleanup(exe)
+            self.assertEqual(os.listdir(tmp), ["EdenLauncher.exe"])
+            cleanup(exe)                                        # nothing left: no error
+            with self.assertRaises(OSError):
+                rollback(exe)                                   # nothing to go back to...
+            self.assertEqual(content(exe), "old")               # ...and nothing lost
 
     def test_updater_states(self):
         import time as clock
@@ -2364,6 +2388,390 @@ class LowBatteryTests(unittest.TestCase):
         app.pads[1]["battery"] = (90, False)
         app.report_low_batteries()
         self.assertEqual(toasts, [])
+
+
+
+class SafeRestoreTests(unittest.TestCase):
+    """A restore must never cost the saves it replaces (Core/Backup.py)."""
+
+    GAME = {"title": "Mario Kart", "title_id": "0100152000022000"}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = os.path.join(self._tmp.name, "save")
+        self.folder = os.path.join(self.root, "0000000000000000", "user", "0100152000022000")
+        self.backups = os.path.join(self._tmp.name, "backups")
+        os.makedirs(self.folder)
+        self._write("old progress")
+        from Core.Backup import backup_saves
+        self.zip = backup_saves(self.GAME, self.root, [self.folder], self.backups, now=1000)
+        self._write("new progress")
+
+    def _write(self, text, name="progress.bin"):
+        with open(os.path.join(self.folder, name), "w") as f:
+            f.write(text)
+
+    def _read(self, name="progress.bin"):
+        with open(os.path.join(self.folder, name)) as f:
+            return f.read()
+
+    def _damage(self, path):
+        """Flip bytes of the first packed file: the zip still opens and lists fine."""
+        import zipfile
+        with zipfile.ZipFile(path) as archive:
+            info = archive.infolist()[0]
+        with open(path, "r+b") as f:
+            f.seek(info.header_offset + 30 + len(info.filename) + 3)
+            f.write(b"\xff\x00\xff\x00")
+
+    def test_no_safety_copy_no_restore(self):
+        from unittest import mock
+        from Core import Backup
+        with mock.patch.object(Backup.zipfile.ZipFile, "write", side_effect=OSError("disk full")):
+            with self.assertRaises(Backup.SafetyCopyError) as stop:
+                Backup.restore_safely(self.GAME, self.zip, self.root, [self.folder], self.backups)
+        self.assertIn("disk full", str(stop.exception))
+        self.assertEqual(self._read(), "new progress")
+
+    def test_the_current_saves_are_kept_as_a_backup(self):
+        import zipfile
+        from Core.Backup import list_backups, restore_safely
+        self.assertEqual(restore_safely(self.GAME, self.zip, self.root, [self.folder], self.backups), 1)
+        self.assertEqual(self._read(), "old progress")
+        found = list_backups(self.GAME, self.backups)
+        self.assertEqual(len(found), 2)
+        with zipfile.ZipFile(found[0]["path"]) as archive:
+            self.assertEqual(archive.read(archive.namelist()[0]), b"new progress")
+        self.assertEqual(os.listdir(self.root), ["0000000000000000"])           # no temporary folder left
+
+    def test_a_damaged_backup_touches_nothing(self):
+        import zipfile
+        import zlib
+        from Core.Backup import restore
+        self._damage(self.zip)
+        with self.assertRaises((zipfile.BadZipFile, zlib.error)):
+            restore(self.zip, self.root, [self.folder])
+        self.assertEqual(self._read(), "new progress")
+        self.assertEqual(os.listdir(self.root), ["0000000000000000"])
+
+    def test_a_failure_half_way_puts_everything_back(self):
+        from unittest import mock
+        from Core import Backup
+        self._write("more", "second.bin")
+        real, calls = os.replace, []
+
+        def flaky(a, b):
+            calls.append(b)
+            if len(calls) == 2:                             # the folder is aside, the first file cannot be placed
+                raise PermissionError("in use")
+            return real(a, b)
+        with mock.patch.object(Backup.os, "replace", flaky):
+            with self.assertRaises(PermissionError):
+                Backup.restore(self.zip, self.root, [self.folder])
+        self.assertEqual((self._read(), self._read("second.bin")), ("new progress", "more"))
+        self.assertEqual(os.listdir(self.root), ["0000000000000000"])
+
+    def test_unchanged_saves_need_a_readable_backup(self):
+        from Core.Backup import backup_saves
+        current = backup_saves(self.GAME, self.root, [self.folder], self.backups, now=2000)
+        self.assertIsNone(backup_saves(self.GAME, self.root, [self.folder], self.backups, now=3000, verify=True))
+        self._damage(current)
+        self.assertIsNone(backup_saves(self.GAME, self.root, [self.folder], self.backups, now=3000))
+        self.assertIsNotNone(backup_saves(self.GAME, self.root, [self.folder], self.backups, now=3000, verify=True))
+        with open(sorted(os.scandir(os.path.dirname(current)), key=lambda e: e.name)[-1].path, "w") as f:
+            f.write("not a zip")
+        self.assertIsNotNone(backup_saves(self.GAME, self.root, [self.folder], self.backups, now=4000, strict=True))
+
+    def test_worker_runs_jobs_in_order_off_the_main_thread(self):
+        import threading
+        import time as clock
+        from Core.Backup import Worker
+        worker, seen, told = Worker(), [], []
+        gate = threading.Event()
+        worker.submit(lambda: (gate.wait(5), seen.append(threading.current_thread() is threading.main_thread())))
+        worker.submit(lambda: seen.append("second") or 7, lambda result, error: told.append((result, error)))
+        worker.submit(lambda: 1 / 0, lambda result, error: told.append((result, type(error))))
+        self.assertTrue(worker.busy)
+        gate.set()
+        for _ in range(300):
+            if not worker.busy:
+                break
+            clock.sleep(0.01)
+        self.assertFalse(worker.busy)
+        self.assertEqual((seen, told), ([False, "second"], []))
+        for call in worker.finished():
+            call()
+        self.assertEqual(told, [(7, None), (None, ZeroDivisionError)])
+
+
+class StateFileTests(unittest.TestCase):
+    """Play time and favourites survive a damaged state file (Core/Settings.py)."""
+
+    def _load(self, tmp):
+        from Core.Settings import load_settings
+        return load_settings(tmp, "EdenLauncher", language="en")
+
+    def _saved(self, tmp):
+        settings = self._load(tmp)
+        settings.save_state(play={"A": [3600, 1]}, favorites=["A"])
+        settings._write_copy()
+        return settings.state_path
+
+    def test_damaged_file_comes_back_from_the_copy(self):
+        for damage in ("", '{"play": {"A": [36', "[1, 2]", "\0" * 40):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = self._saved(tmp)
+                with open(path, "w") as f:
+                    f.write(damage)
+                settings = self._load(tmp)
+                self.assertTrue(settings.state_recovered)
+                self.assertEqual(settings.state["play"], {"A": [3600, 1]})
+                self.assertTrue(os.path.exists(path + ".damaged"))
+                settings.save_state(tab="all")                  # and it goes on from there
+                self.assertEqual(self._load(tmp).state["favorites"], ["A"])
+                self.assertFalse(self._load(tmp).state_recovered)
+
+    def test_without_a_copy_it_starts_empty_and_still_saves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "EdenLauncher.state.json")
+            with open(path, "w") as f:
+                f.write("[1]")
+            settings = self._load(tmp)
+            self.assertEqual((settings.state, settings.state_recovered), ({}, False))
+            settings.save_state(sort="az")
+            self.assertEqual(self._load(tmp).state, {"sort": "az"})
+
+    def test_entries_of_the_wrong_type_are_dropped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "EdenLauncher.state.json"), "w") as f:
+                json.dump({"favorites": "A", "play": {"A": [5, 1], "B": 7, "C": ["x"]}, "running": None, "own": 1}, f)
+            self.assertEqual(self._load(tmp).state, {"play": {"A": [5, 1]}, "running": None, "own": 1})
+
+    def test_read_only_after_another_build_took_over(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._load(tmp)
+            settings.save_state(tab="all")
+            settings.read_only = True
+            settings.save_state(tab="recent")
+            settings.keep_state()
+            self.assertEqual(self._load(tmp).state, {"tab": "all"})
+
+
+class StartCheckTests(unittest.TestCase):
+    """Another build is starting: is it up? (Core/Update.py)"""
+
+    def _check(self, tmp, exit_code=None, **kwargs):
+        from Core.Update import StartCheck
+        now = [0.0]
+        check = StartCheck(types.SimpleNamespace(poll=lambda: exit_code), os.path.join(tmp, "started"),
+                           clock=lambda: now[0], **kwargs)
+        return check, now
+
+    def test_reports(self):
+        from Core.Update import report_started
+        with tempfile.TemporaryDirectory() as tmp:
+            check, now = self._check(tmp)
+            self.assertEqual(check.state(), "waiting")
+            report_started(check.path)
+            self.assertEqual(check.state(), "ok")
+            report_started(check.path, "ImportError: no module")
+            self.assertEqual((check.state(), check.error), ("failed", "ImportError: no module"))
+            report_started(None)                                # started by hand: nobody to tell
+
+    def test_gone_or_silent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            check, _ = self._check(tmp, exit_code=3)
+            self.assertEqual((check.state(), check.error), ("failed", "exit code 3"))
+            check, now = self._check(tmp)
+            now[0] = 89
+            self.assertEqual(check.state(), "waiting")
+            now[0] = 91
+            self.assertEqual(check.state(), "failed")
+            check, now = self._check(tmp, reports=False)        # an older build never reports
+            now[0] = 16
+            self.assertEqual(check.state(), "ok")
+
+    def test_a_build_that_failed_is_not_offered_again(self):
+        from Core.Update import UpdateCheck
+        state = {"update_latest": 45, "update_checked": 0}
+        settings = types.SimpleNamespace(state=state, save_state=lambda **v: state.update(v))
+        check = UpdateCheck(settings, 44, fetch=lambda: "build-45")
+        self.assertEqual(check.newer, 45)
+        check.skip_build(45)
+        check.run()
+        self.assertIsNone(check.newer)
+        self.assertIsNone(UpdateCheck(settings, 44).newer)      # nor after a restart
+        check.run_asked()                                       # unless asked for
+        self.assertEqual(check.newer, 45)
+
+    def test_crash_at_startup_is_reported_instead_of_shown(self):
+        import importlib
+        from unittest import mock
+        bootstrap = importlib.import_module("Core.Bootstrap")
+        shown = []
+        with tempfile.TemporaryDirectory() as tmp:
+            flag = os.path.join(tmp, "started")
+            with mock.patch.dict(os.environ, {"EDEN_LAUNCHER_STARTED_FILE": flag}), \
+                    mock.patch.object(bootstrap, "base_dir", lambda: tmp), \
+                    mock.patch.object(bootstrap, "_run", mock.Mock(side_effect=RuntimeError("boom"))), \
+                    mock.patch.object(sys.modules["tkinter"].messagebox, "showerror",
+                                      lambda *a: shown.append(a)):
+                with self.assertRaises(SystemExit):
+                    bootstrap.run(types.SimpleNamespace(name="Eden"))
+                self.assertNotIn("EDEN_LAUNCHER_STARTED_FILE", os.environ)      # not for the emulator
+            bootstrap._started_file = None
+            with open(flag) as f:
+                self.assertEqual(f.read(), "failed: RuntimeError: boom")
+        self.assertEqual(shown, [])
+
+
+class UnknownPlayersTests(unittest.TestCase):
+    def test_games_without_a_player_count_come_last_in_the_group_tab(self):
+        from Core.Library import tab_games
+        games = [{"title": t, "path": t, "players": n} for t, n in
+                 (("Unknown", None), ("Solo", 1), ("Four", 4), ("Zero", 0), ("Two", 2))]
+        shown, pinned = tab_games(games, "players", 2)
+        self.assertEqual(([g["title"] for g in shown], pinned), (["Four", "Two", "Unknown", "Zero"], 0))
+
+
+class LastPlayersTests(unittest.TestCase):
+    PAD, OTHER = "030000005e0400008e02000000007801", "030000004c050000cc09000000006800"
+
+    def _pads(self, *names):
+        return [{"path": n, "guid": self.OTHER if n.startswith("ds") else self.PAD} for n in names]
+
+    def test_seats(self):
+        from Core.AppShared import match_last_players
+        order = lambda last, pads: [p and p["path"] for p in match_last_players(last, pads)]    # noqa: E731
+        last = self._pads("X#1", "X#0", "ds0")
+        self.assertEqual(order(last, self._pads("X#0", "X#1", "ds0")), ["X#1", "X#0", "ds0"])   # same devices
+        self.assertEqual(order(last, self._pads("X#2", "X#3", "ds5")), ["X#2", "X#3", "ds5"])   # same models
+        self.assertEqual(order(last, self._pads("X#0")), [None, "X#0", None])
+        self.assertEqual(order(last, self._pads("X#0", "X#1", "X#2")), ["X#1", "X#0", "X#2"])   # another model
+        self.assertEqual(order([], self._pads("X#0")), [])
+
+    @unittest.skipUnless(HAS_TK, "needs Tk")
+    def test_restore_players(self):
+        from Core.App import LauncherApp
+        app = LauncherApp.__new__(LauncherApp)
+        state = {"last_players": [
+            {"path": "X#1", "guid": self.PAD, "profile": "Nintendo", "avatar": "moon"},
+            {"path": "X#0", "guid": self.PAD, "profile": "gone", "avatar": "leaf"},
+            {"path": "X#2", "guid": self.PAD, "profile": "Xbox", "avatar": "star"}]}
+        app.emu = types.SimpleNamespace(settings=types.SimpleNamespace(
+            state=state, save_state=lambda **values: state.update(values)))
+        toasts, pulses = [], []
+        app.sounds = types.SimpleNamespace(play=lambda *a: None)
+        app.refresh_grid = app.update_hints = lambda: None
+        app.ui = types.SimpleNamespace(hop=lambda *a, **k: None, flash_slot=lambda *a, **k: None,
+                                       show_toast=lambda text, color=None: toasts.append(text))
+        app.pads = {i: {"path": f"X#{i}", "guid": self.PAD, "name": "Pad"} for i in range(2)}
+        app._pad_order, app.assignments, app.hid_profiles = [0, 1], [], {}
+        app.profile_keys, app.default_profile = ["Xbox", "Nintendo"], "Xbox"
+        app.confirm_player_number = lambda iid, n, sound=True, **k: pulses.append((iid, n, sound))
+        self.assertTrue(app.can_restore_players())
+        app.restore_players()
+        self.assertEqual([(a["path"], a["profile_key"]) for a in app.assignments],
+                         [("X#1", "Nintendo"), ("X#0", "Xbox")])
+        self.assertEqual([app.avatar_of(0), app.avatar_of(1)], ["moon", "leaf"])
+        self.assertEqual(pulses, [(1, 1, False), (0, 2, True)])
+        self.assertIn("1", toasts[-1])                          # one is missing
+        self.assertFalse(app.can_restore_players())
+        self.assertEqual([seat["path"] for seat in app.seats_to_keep()], ["X#1", "X#0"])
+
+
+@unittest.skipUnless(HAS_TK, "needs Tk")
+class PulseTests(unittest.TestCase):
+    """The number a controller pulses is only the last one (Core/AppPlayers)."""
+
+    def _app(self):
+        from Core.App import LauncherApp
+        app = LauncherApp.__new__(LauncherApp)
+        jobs, app.felt = {}, []
+
+        def after(ms, fn, *args):
+            jobs[len(jobs)] = (ms, fn, args)
+            return len(jobs) - 1
+        app.jobs = jobs
+        app.root = types.SimpleNamespace(after=after, after_cancel=lambda job: jobs.__setitem__(job, None))
+        app.sounds = types.SimpleNamespace(play=lambda *a: None)
+        app.sdl = types.SimpleNamespace(rumble=lambda ctrl, strength, ms: app.felt.append(ctrl))
+        app.pads, app._pulses = {1: {"ctrl": 1}, 2: {"ctrl": 2}}, {}
+        app.process, app.rumble_enabled = None, True
+        return app
+
+    def test_a_new_number_replaces_the_one_still_pulsing(self):
+        app = self._app()
+        for number in (3, 2, 1):                                # P4 -> P1 with three quick presses
+            app.confirm_player_number(1, number, delay_ms=400)
+        app.confirm_player_number(2, 4)                         # another controller is not affected
+        pending = [job for job in app.jobs.values() if job]
+        for _, fn, args in pending:
+            fn(*args)
+        self.assertEqual((app.felt.count(1), app.felt.count(2)), (1, 4))
+
+    def test_two_answers_in_a_row_are_kept_apart(self):
+        app = self._app()
+        app.confirm_player_number(1, 2)
+        app.confirm_player_number(1, 2)
+        self.assertGreaterEqual(min(job[0] for job in app.jobs.values() if job), 300)
+
+
+@unittest.skipUnless(HAS_TK, "needs Tk")
+class SessionTests(unittest.TestCase):
+    """Play time during, after and across a game (Core/AppLibrary)."""
+
+    GAME = {"title": "Alpha", "path": "/g/a.nsp", "title_id": "01"}
+
+    def _app(self, tmp):
+        from Core.Achievements import Achievements
+        from Core.App import LauncherApp
+        from Core.Settings import load_settings
+        app = LauncherApp.__new__(LauncherApp)
+        app.emu = types.SimpleNamespace(settings=load_settings(tmp, "EdenLauncher", language="en"))
+        app.emu.settings.keep_state = app.emu.settings._write_copy      # at once: the folder goes away
+        app.achievements = Achievements(app.emu.settings)
+        app.trophy_queue, app.assignments, app.games, app.backed_up = [], [{}, {}], [], []
+        app._away_since, app.session = None, None
+        app.back_up = lambda game: app.backed_up.append(game["title"])
+        return app
+
+    def test_time_away_does_not_count_and_the_saves_are_backed_up(self):
+        import time as clock
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._app(tmp)
+            app.start_session(self.GAME)
+            app.session["start"] -= 1000
+            app.session["away"] = 300.0
+            app._away_since = clock.monotonic() - 100           # closed from the menu, open for 100 s
+            app.end_session()
+            state = app.emu.settings.state
+            self.assertAlmostEqual(state["play"]["01"][0], 600, delta=2)
+            self.assertAlmostEqual(state["sessions"][-1][3], 600, delta=2)
+            self.assertEqual(app.backed_up, ["Alpha"])
+            self.assertIsNone(app.session)
+
+    def test_a_game_cut_short_is_counted_at_the_next_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._app(tmp)
+            app.start_session(self.GAME)
+            app.note_session()                                  # just started: nothing to note yet
+            self.assertIsNone(app.emu.settings.state.get("running"))
+            app.session["start"] -= 500
+            app.note_session()
+            noted = app.emu.settings.state["running"]
+            app.session["start"] -= 30
+            app.note_session()                                  # noted a moment ago
+            self.assertEqual(app.emu.settings.state["running"], noted)
+            # ...power cut
+            app = self._app(tmp)
+            app.recover_session()
+            state = app.emu.settings.state
+            self.assertAlmostEqual(state["play"]["01"][0], 500, delta=2)
+            self.assertEqual((state["sessions"][-1][1], state["sessions"][-1][4]), ("Alpha", 2))
+            app.recover_session()                               # once
+            self.assertEqual(len(app.emu.settings.state["sessions"]), 1)
 
 
 if __name__ == "__main__":

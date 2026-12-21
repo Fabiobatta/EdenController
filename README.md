@@ -19,7 +19,7 @@ Eden stores each player's controller as a GUID plus a *connection order*. When y
 3. Press **Start**: pick a game from the grid (or it launches the game passed by your streaming app).
 4. The launcher rewrites only the controller part of Eden's config, turns on docked (TV) mode for 2+ players, and starts Eden.
 
-Besides the players, the launcher sets three Eden options, each of which can be left alone in the settings: docked mode, the games' mouse-only "controllers" window (skipped), and the "are you sure you want to close?" question (off, so the launcher can close Eden cleanly). Nothing else in your Eden setup is touched. The interface is in English or Italian (follows Windows).
+Besides the players, the launcher sets four Eden options, each of which can be left alone in the settings: docked mode, the games' mouse-only "controllers" window (skipped), the "are you sure you want to close?" question (off, so the launcher can close Eden cleanly), and "pause when in background" (on, so the game waits while the launcher's menu is over it). Nothing else in your Eden setup is touched. The interface is in English or Italian (follows Windows).
 
 ## Features
 
@@ -29,12 +29,12 @@ Besides the players, the launcher sets three Eden options, each of which can be 
 - **Controller batteries**: next to the clock and on each player's card, for the controllers that report one (wired and virtual pads usually do not).
 - **Launch screen**: the cover, who plays where and "Starting Eden…"; on Windows it stays in front of the emulator, "Loading the game…", until the game is on screen (Eden's loading screen and shaders included), then the cover grows into a dark screen and the game appears (`loading_screen = false` to show the emulator at once).
 - **Eden's dialogs from the controller**: when the emulator opens a window meant for a mouse (for example Eden 0.2's "Game Requires Firmware", shown only for Mario Kart 8 Deluxe), the launcher shows it and **A** answers OK, **B** Cancel. Before starting Mario Kart 8 Deluxe it also checks that a firmware is installed.
-- **Updates from the controller**: when a newer build is out, Settings (**LB**) → "Update to build N" downloads it from GitHub, checks it against the published SHA-256, swaps it in and restarts; "Check for updates now" asks at once.
+- **Updates from the controller**: when a newer build is out, Settings (**LB**) → "Update to build N" downloads it from GitHub, checks it against the published SHA-256, swaps it in and restarts; "Check for updates now" asks at once. A build that does not start is undone by itself, and "Go back to build N" returns to the one before the last update (kept as `EdenLauncher.exe.old`).
 - **Check page**: Settings → Check shows, for each emulator, the program, its configuration, keys and firmware, then the game folders, the games found, the controllers and the build, each green, yellow or red.
 - **Low batteries**: controllers are read during the game too; back in the launcher it names the players whose controller is under 15%.
 - **Small animations** (off with `animations = false`): the grid slides sideways on a new tab, knocks against its edges, a new favourite's star bursts into sparks, the play time counts up, a joining player's icon hops and the split-screen map divides anew.
 - **Instant start**: the list of the last scan shows up at once, while the folders are checked again in the background.
-- **Player count on every cover**: green if the game supports everyone who joined, red if not. **Y** shows only games that fit your group.
+- **Player count on every cover**: green if the game supports everyone who joined, red if not. **Y** shows only games that fit your group, followed by those whose player count is unknown, marked **?**.
 - **Roulette** (**X**): a spinning strip that picks a random game, only among games that support all joined players.
 - **A menu for every game** (**Start**): favourite, hide, sort order, split-screen layout, which emulator starts it, and **restore a save backup** without leaving the couch.
 - **Settings on screen** (**LB** on the player screen): language, theme (dark / OLED black), accent colour, sounds, rumble, game folders, emulators, docked mode… no file to edit.
@@ -43,10 +43,13 @@ Besides the players, the launcher sets three Eden options, each of which can be 
 - **Smooth, light animations**: a gliding focus frame, rows sliding in, cross-fading backgrounds, a breathing glow, a settings drawer. They can be turned off.
 - **Sounds**: soft synthesised bells and wooden ticks, a different note for every player number. Replace any of them with your own `.wav` in a `sounds` folder.
 - **Play time, statistics, achievements**: recent / A–Z / most played order, last 7 days, most played games, 14 small rewards ("Party of four", "Night owl"…), shown with **RB**.
-- **Save backups**: your Eden saves are zipped before each launch (last 10 kept per game, skipped if unchanged).
-- **Close a game from the controller**: hold **Back + LB + RB**. Eden is asked to close properly (and killed only if it does not answer), then you pick: change players, another game, or the desktop.
-- **Tells you when a game did not start**: if Eden closes right after a launch, the last errors of its log are on screen.
-- **Controller dropped mid-game?** Its player slot waits for it and goes back to it when it reconnects.
+- **Save backups**: your Eden saves are zipped in the background when a game closes, and before it starts if they changed since (last 10 kept per game). Restoring one first backs up the current save, and changes nothing if that fails or the backup is damaged.
+- **Close a game from the controller**: hold **Back + LB + RB**. The game pauses, then you pick: change players, another game, the desktop, or back to the game. Eden is asked to close properly (and killed only if it does not answer).
+- **"Quit app" in Moonlight is safe**: Eden gets the time to close properly before the launcher goes, and the play time is saved (it is also noted every few minutes, in case the PC goes off).
+- **Same players as last time**: **R3** on the player screen puts everyone back in their seat, with their icon and layout.
+- **Which player am I?** **L3**, on every screen and in the close menu: the controller pulses its player number and its card lights up.
+- **Tells you when a game did not start**: if Eden cannot be started, or closes right after a launch, the reason or the last errors of its log are on screen, answered with **A**.
+- **Controller dropped mid-game?** Its player slot waits for it and goes back to it when it reconnects. When they all go at once (the stream dropped) the game pauses until you are back, and that time does not count as played.
 - Rumble, interface sounds, a selection colour taken from each game's cover, idle dimming for the TV, a note when a newer build is out.
 
 ## Controls
@@ -56,6 +59,8 @@ Besides the players, the launcher sets three Eden options, each of which can be 
 | Players | **A** / **B** | Join / leave |
 | Players | **X** | Change your button layout |
 | Players | **D-pad** ◀ ▶ | Change your icon |
+| Players | **D-pad** ▲ ▼ | Swap places with the player before / after you |
+| Players | **R3** | Same players as last time |
 | Players | **Y** | Resume the last game |
 | Players | **LB** / **RB** | Settings / achievements and statistics |
 | Players | **Start** | Choose a game |
@@ -64,7 +69,8 @@ Besides the players, the launcher sets three Eden options, each of which can be 
 | Games | **Y** | Only games for all players (the "For N players" tab) |
 | Games | **Start** / **Back** | The game's menu / favourite |
 | Games | **LB RB** / **LT RT** | Tabs / next letter |
-| In game | **Back + LB + RB** | Close menu (change players, another game, desktop, or resume) |
+| Everywhere | **L3** | Which player am I? (in game: from the close menu) |
+| In game | **Back + LB + RB** | Pause and close menu (change players, another game, desktop, or resume) |
 
 ## Setup
 
@@ -106,6 +112,7 @@ Most options are on the settings screen (**LB**). They live in `EdenLauncher.ini
 | `theme` / `accent` | `dark` / `violet` | `dark` or `oled` (pure black); accent `violet`, `azure`, `mint`, `amber` or `rose` |
 | `animations` / `idle_dim_minutes` | `true` / `5` | Screen fades; dim the screen when idle (`0` = never) |
 | `confirm_close` | `off` | `off` turns off Eden's "are you sure?" on closing, `keep` leaves it |
+| `pause_in_menu` | `on` | `on` pauses the game while the launcher is over it, `keep` leaves Eden's own setting |
 | `check_updates` | `true` | Say when a newer build is on GitHub (once a day, nothing is downloaded) |
 | `steamgriddb_api_key` | *(empty)* | Free key to auto-download missing covers from SteamGridDB |
 

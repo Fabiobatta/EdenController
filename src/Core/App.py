@@ -30,6 +30,7 @@ Work kept off the 16 ms loop:
     - controllers are opened once, when they appear (sync_pads)
     - the game library is scanned on a background thread while players join
     - pictures are downloaded on a background thread (Core/Art.py)
+    - saves are backed up and restored on a background thread (Core/Backup.py)
 """
 
 import ctypes
@@ -41,6 +42,7 @@ import time
 from . import Library
 from .Achievements import Achievements
 from .Art import ArtLibrary
+from .Backup import Worker
 from .Build import BUILD
 from .I18n import t
 from .Log import log
@@ -146,6 +148,13 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
         self._dialog = None                 # (hwnd, title) of the emulator's dialog being asked about
         self._dialogs_seen = set()          # dialogs already asked about in this game
         self._dialog_next = 0.0
+        self._away_since = None             # the launcher is over the running game since then
+        self._resuming = None               # back to the game as soon as the buttons are up (at this time at most)
+        self._pads_gone = None              # in a game: no controller left since then
+        self._had_pads = False              # ...and there were some before
+        self._leaving = False               # the host asked the launcher to close
+        self.saves = Worker()               # save backups and restores, off the UI thread
+        self._backup_error = None           # why the last backup failed, until it is told
         self._mode_before_splash = "GAMES"
         self._loop_errors = 0
         self._trigger_held = {}             # {instance id: (LT, RT)} for the letter jump
@@ -180,12 +189,13 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
         self._batteries = None              # last batteries shown
         self._low_batteries = {}            # path -> lowest level read during the game (under LOW_BATTERY)
         self._whoami_until = {}             # instance id -> end of its "where am I?" pulses
+        self._pulses = {}                   # instance id -> (end, jobs) of the player number it is pulsing
         self._updater = None                # Core.Update.Updater while a newer build downloads
         self._update_shown = None           # the download percentage on screen
         self._update_check = None           # thread of a "check now" from the settings
+        self._handover = None               # {"build", "check", "undo", "skip"} while another build starts
         self.hid_profiles = {}              # {path: profile_key} across reconnects
         self.process = None                 # Emulator subprocess handle
-        self.returning_to_launcher = False  # Flag for kill -> restart flow
 
         # Game grid state
         self.mode = "PLAYERS"
@@ -202,7 +212,11 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
         self._combo = combo
         self._set_tip()
         self._set_brand()
+        self.recover_session()
         self.update_hints()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_host_close)
+        if settings.state_recovered:
+            self.ui.show_toast(t("toast_state_recovered"), COLOR["OK"])
 
         if self.picker:
             self._load_snapshot()
@@ -250,6 +264,8 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
             self.quit()
         elif self.ui.alert_mode == "KILL_CONFIRM":
             self.kill_and_quit()
+        elif self.ui.alert_mode == "RECONNECT":
+            self._resume_game()
         elif self.ui.alert_mode == "CONFIRM":
             self._answer_confirm(True)
         elif self.ui.alert_mode == "EMU_DIALOG":
@@ -282,8 +298,12 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
             self._answer_dialog(False)
         elif self.ui.alert_mode == "BUSY":
             return
+        elif self.ui.alert_mode in ("KILL_CONFIRM", "RECONNECT"):
+            self._resume_game()
         elif self.ui.alert_mode:
             self.ui.close_alert()
+        elif self.process or self.closing:
+            return
         elif self.mode == "SPLASH":
             self.cancel_splash()
         elif self.mode == "MENU":
@@ -340,6 +360,12 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
         # ====================================================================
         if self.closing:
             self._poll_closing()
+        elif self.process and self.ui.alert_mode in ("KILL_CONFIRM", "RECONNECT"):
+            if self.process.poll() is not None:         # it closed under the menu
+                self.ui.close_alert()
+                self._check_process()
+            elif self._resuming is not None:
+                self._finish_resume(now)
         elif self.process and not self.ui.alert_mode:
             self._check_process()
             if self.process and self._loading:
@@ -347,16 +373,15 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
             if self.process and now >= self._dialog_next:
                 self._dialog_next = now + DIALOG_POLL_S
                 self._watch_dialogs()
-            if self.process and not self.ui.alert_mode and self.kill_combo_pressed():
-                self.root.deiconify()  # Bring launcher to foreground
-                log("INFO", "Kill combo detected - showing menu")
-                self._held, self._held_next = None, 0.0
-                buttons = [("a", "alert_kill_launcher")]
-                if self.picker and self.games:
-                    buttons.append(("x", "alert_kill_games"))
-                buttons += [("y", "alert_kill_desktop"), ("b", "alert_kill_cancel")]
-                self.ui.show_alert("KILL_CONFIRM", buttons=tuple(buttons),
-                                   name=(self.running_emu or self.emu).display_name)
+                if not self.ui.alert_mode:
+                    self._watch_front()
+                self.note_session()
+            if self.process and not self.ui.alert_mode:
+                if self.kill_combo_pressed():
+                    log("INFO", "Kill combo detected - showing menu")
+                    self._open_close_menu()
+                else:
+                    self._watch_pads(now)
 
         # ====================================================================
         # HOT-PLUG
@@ -365,13 +390,14 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
             self.on_pads_changed()
         if self.ui.alert_mode == "KILL_CONFIRM":
             self.report_held_buttons()
+        elif self.ui.alert_mode == "RECONNECT":
+            self.report_players_back()
         if self.ui.alert_mode == "EMU_DIALOG" and self._dialog and not dialog_open(self._dialog[0]):
             log("INFO", "The emulator's dialog was closed outside the launcher", self._dialog[1])
             self._dialog = None
             self.ui.close_alert()
-            if not self._loading:
-                self.root.withdraw()
-        if self._updater or self._update_check:
+            self._uncover_game()
+        if self._updater or self._update_check or self._handover:
             self._watch_update()
         if now >= self._battery_next:                   # during the game too: low batteries are told after it
             self._battery_next = now + BATTERY_POLL_S
@@ -382,12 +408,18 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
         # ====================================================================
         for game in self.art.take_finished():
             self.ui.games_art_changed(game)
+        for tell in self.saves.finished():
+            tell()
         idle = not self.process and not self.ui.alert_mode and not self.closing
         if self.trophy_queue and idle and not self.ui.trophy_showing and self.mode != "SPLASH":
             self.announce_trophy(self.trophy_queue.pop(0))
         if self.art.sgdb_missing != self._sgdb_missing_saved:
             self._sgdb_missing_saved = set(self.art.sgdb_missing)
             self.emu.settings.save_state(covers_not_found=sorted(self._sgdb_missing_saved))
+        if self._backup_error and idle and self.mode != "SPLASH":
+            log("WARNING", "Told: the saves could not be backed up", self._backup_error)
+            self._backup_error = None
+            self.ui.show_toast(t("toast_backup_failed"), COLOR["WARN"])
         if self.update.newer and not self._update_told and idle and self.mode == "PLAYERS":
             self._update_told = True
             self._set_brand()
@@ -465,7 +497,15 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
         mode = self.ui.alert_mode
         if time.monotonic() - self.ui.alert_since < ALERT_GUARD_S:
             return      # a press meant for the screen underneath (e.g. A to join)
-        if mode == "KILL_CONFIRM":
+        if self._resuming is not None:
+            return      # already on the way back to the game
+        if mode == "RECONNECT":
+            if button == sdl.SDL_CONTROLLER_BUTTON_A:
+                self._resume_game()
+            elif button == sdl.SDL_CONTROLLER_BUTTON_Y:
+                self.ui.close_alert()
+                self._open_close_menu()
+        elif mode == "KILL_CONFIRM":
             if button == sdl.SDL_CONTROLLER_BUTTON_LEFT_STICK and which is not None:
                 self.where_am_i(which)              # in the game: "which player am I?"
             elif button == sdl.SDL_CONTROLLER_BUTTON_A:
@@ -475,9 +515,7 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
             elif button == sdl.SDL_CONTROLLER_BUTTON_Y:
                 self.kill_and_quit()                # Exit to desktop
             elif button == sdl.SDL_CONTROLLER_BUTTON_B:
-                self.ui.close_alert()
-                if not self._loading:
-                    self.root.withdraw()            # Cancel, resume game
+                self._resume_game()
         elif mode == "BUSY":
             return                                  # an update installing: nothing to answer
         elif mode == "EMU_DIALOG":
@@ -588,6 +626,8 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
                 self.remove_player(which)
         elif button == sdl.SDL_CONTROLLER_BUTTON_Y:
             self.resume_last_game(which)
+        elif button == sdl.SDL_CONTROLLER_BUTTON_RIGHT_STICK:
+            self.restore_players()                  # R3: everyone back where they were last time
         elif button == sdl.SDL_CONTROLLER_BUTTON_RIGHT_SHOULDER:
             self.show_trophies()
         elif button == sdl.SDL_CONTROLLER_BUTTON_LEFT_SHOULDER:
@@ -624,6 +664,8 @@ class LauncherApp(PlayersMixin, LibraryMixin, LaunchMixin, MenusMixin):
             else:
                 start = t("hint_launch", name=self.emu.display_name)
             hints = [("a", t("hint_join"))]
+            if self.can_restore_players():
+                hints.append(("rs", t("hint_same_players")))
             if self.assignments:
                 hints += [("x", t("hint_layout")), ("b", t("hint_leave")), ("ls", t("hint_whoami"))]
             if len(self.assignments) > 1:

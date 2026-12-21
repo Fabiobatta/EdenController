@@ -10,8 +10,10 @@ the rest of the file - user edits, comments - is never rewritten.
     [Launcher]              generic options, read by Core
     [<Emulator>]            emulator options, text supplied by the adapter
 
-A small JSON state file ("<Name>Launcher.state.json") next to it remembers
-things like the last game played; losing it is harmless.
+A small JSON state file ("<Name>Launcher.state.json") next to it holds what
+the launcher remembers: play time, favourites, achievements, icons, the
+last game and players. A copy known to be good, written through to the disk
+("....state.json.bak"), takes over if a power cut damages it.
 """
 
 import json
@@ -47,7 +49,8 @@ sound_volume = 70
 ; folder next to the launcher (join1..join8, blip1..blip8, select, back,
 ; move, toggle, launch, tick, win, trophy, leave, error)
 
-; Back up a game's saves before starting it from the game grid: true / false
+; Back up a game's saves when it closes (and before it starts, if they
+; changed in the meantime): true / false
 backup_saves = true
 ; Backup folder (relative to the launcher, or a full path such as a
 ; OneDrive folder: %USERPROFILE%\\OneDrive\\Eden saves)
@@ -119,7 +122,8 @@ sound_volume = 70
 ; "sounds" accanto al launcher (join1..join8, blip1..blip8, select, back,
 ; move, toggle, launch, tick, win, trophy, leave, error)
 
-; Backup dei salvataggi prima di avviare un gioco dalla lista: true / false
+; Backup dei salvataggi quando un gioco si chiude (e prima di avviarlo, se
+; nel frattempo sono cambiati): true / false
 backup_saves = true
 ; Cartella dei backup (relativa al launcher, oppure un percorso completo,
 ; es. una cartella di OneDrive: %USERPROFILE%\\OneDrive\\Salvataggi Eden)
@@ -179,6 +183,14 @@ def defaults_language():
     from .I18n import detect_language
     return "it" if detect_language() == "it" else "en"
 
+
+# What the state file must hold under each name; anything else found there is
+# dropped on load instead of breaking the launcher later on
+STATE_TYPES = {
+    "play": dict, "favorites": list, "hidden": list, "sessions": list, "achievements": dict,
+    "roulette_picks": dict, "avatars": list, "emulators": dict, "split": dict, "covers_not_found": list,
+    "last_players": list, "running": dict,
+}
 
 # kill_combo names -> SDLManager button attribute
 BUTTON_NAMES = {
@@ -284,7 +296,11 @@ class Settings:
         self.path = path
         self.state_path = None
         self.state = {}
+        self.state_recovered = False        # the state file was damaged: read from its copy
+        self.read_only = False              # nothing is written any more (a new build has taken over)
         self._state_lock = threading.Lock()
+        self._copy_lock = threading.Lock()
+        self._copied = None                 # what the .bak copy holds
 
     # ------------------------------------------------------------------
     # Typed getters
@@ -343,8 +359,25 @@ class Settings:
         """Merge values into the state file. Safe to call from any thread."""
         with self._state_lock:
             self.state.update(values)
-            if self.state_path:
+            if self.state_path and not self.read_only:
                 _write_json(self.state_path, self.state)
+
+    def keep_state(self):
+        """
+        Refresh the .bak copy of the state file, in the background: called
+        when the launcher starts and after something worth keeping (a game
+        played). Waiting for the disk takes a while, which is why the state
+        file itself is written without.
+        """
+        if self.state_path and not self.read_only:
+            threading.Thread(target=self._write_copy, name="state-copy").start()
+
+    def _write_copy(self):
+        with self._copy_lock:
+            with self._state_lock:
+                text = json.dumps(self.state, ensure_ascii=False, indent=2)
+            if text != self._copied and _write_text(self.state_path + COPY_SUFFIX, text, durable=True):
+                self._copied = text
 
     # ------------------------------------------------------------------
     # Caches (library scan results, ...) - disposable, best effort
@@ -369,15 +402,88 @@ class Settings:
             _write_json(path, data, indent=None)
 
 
-def _write_json(path, data, indent=2):
-    """Write JSON atomically; failures are logged, never raised."""
+COPY_SUFFIX = ".bak"
+DAMAGED_SUFFIX = ".damaged"
+
+
+def _write_text(path, text, durable=False):
+    """Write a file atomically; failures are logged, never raised. durable: only return once it is on the disk."""
     tmp = path + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=indent)
+            f.write(text)
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())
         os.replace(tmp, path)
+        return True
     except Exception as e:
         log("WARNING", "Could not write", f"{path}: {e}")
+        return False
+
+
+def _write_json(path, data, indent=2):
+    try:
+        text = json.dumps(data, ensure_ascii=False, indent=indent)
+    except (TypeError, ValueError) as e:
+        log("WARNING", "Could not write", f"{path}: {e}")
+        return False
+    return _write_text(path, text)
+
+
+def _clean_state(state):
+    """`state` without the entries of the wrong type (a hand edit, another version)."""
+    clean = {}
+    for name, value in state.items():
+        expected = STATE_TYPES.get(name)
+        if expected and value is not None and not isinstance(value, expected):
+            log("WARNING", "Dropped from the state file", f"{name}: not a {expected.__name__}")
+            continue
+        clean[name] = value
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)      # noqa: E731
+    played = clean.get("play") or {}
+    if any(not isinstance(v, list) or not all(number(n) for n in v) for v in played.values()):
+        clean["play"] = {k: v for k, v in played.items() if isinstance(v, list) and all(number(n) for n in v)}
+    return clean
+
+
+def load_state(path):
+    """
+    The state file, or its .bak copy when it is missing or damaged (the
+    damaged one is kept as .damaged).
+
+    Returns:
+        (dict, bool): the state, and whether it came from the copy.
+    """
+    damaged = False
+    for candidate in (path, path + COPY_SUFFIX):
+        try:
+            with open(candidate, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            if not isinstance(state, dict):
+                raise ValueError("not a JSON object")
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            log("WARNING", "Could not read", f"{candidate}: {e}")
+            if candidate == path:
+                damaged = True
+            continue
+        if candidate != path:
+            log("WARNING", "State recovered from its copy", candidate)
+            if damaged:
+                _keep_damaged(path)
+        return _clean_state(state), candidate != path
+    if damaged:
+        _keep_damaged(path)
+    return {}, False
+
+
+def _keep_damaged(path):
+    try:
+        os.replace(path, path + DAMAGED_SUFFIX)
+    except OSError as e:
+        log("WARNING", "Could not set the damaged file aside", e)
 
 
 def load_settings(directory, launcher_name, emulator_defaults="", language=None):
@@ -413,9 +519,5 @@ def load_settings(directory, launcher_name, emulator_defaults="", language=None)
 
     settings = Settings(sections, path)
     settings.state_path = os.path.join(directory, f"{launcher_name}.state.json")
-    try:
-        with open(settings.state_path, "r", encoding="utf-8") as f:
-            settings.state = json.load(f)
-    except Exception:
-        settings.state = {}
+    settings.state, settings.state_recovered = load_state(settings.state_path)
     return settings

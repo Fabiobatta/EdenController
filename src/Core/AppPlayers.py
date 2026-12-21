@@ -13,7 +13,8 @@ from .I18n import t
 from .Log import log
 from .Ui import COLOR, player_color
 from .AppShared import (DPAD_BUTTONS, HELD_BUTTONS, HELD_POLL_S, LOW_BATTERY, MAX_PLAYERS, RUMBLE_GAP_MS,
-                        RUMBLE_PULSE_MS, RUMBLE_STRENGTH, TRIGGER_PRESSED, match_reconnects)
+                        RUMBLE_PULSE_MS, RUMBLE_STRENGTH, SEAT_PULSE_DELAY_MS, TRIGGER_PRESSED,
+                        match_last_players, match_reconnects)
 
 
 class PlayersMixin:
@@ -118,6 +119,8 @@ class PlayersMixin:
         """
         self.ui.set_pads(len(self.pads))
         self._restore_waiting()
+        if self.mode == "PLAYERS" and not self.process:
+            self.update_hints()                 # "same players" needs controllers
         connected = {pad["path"] for pad in self.pads.values()}
         dropped = [a for a in self.assignments if not a.get("waiting") and a["path"] not in connected]
         if not dropped:
@@ -164,6 +167,8 @@ class PlayersMixin:
             self.ui.show_toast(t("toast_reconnected", n=player), self.get_assigned_color(pad["path"]))
             if not self.process:
                 self.confirm_player_number(pad["id"], player)
+            elif self.ui.alert_mode == "RECONNECT":     # the game waits: tell them they are back in their seat
+                self.confirm_player_number(pad["id"], player, sound=False, in_game=True)
 
     def drop_waiting(self):
         """Back on the player cards: slots still waiting are freed."""
@@ -193,6 +198,14 @@ class PlayersMixin:
         except Exception:
             return []
         return held
+
+    def report_players_back(self):
+        """While the "reconnect the controllers" screen is open: who is back."""
+        rows = [(f"P{i + 1}", self.get_assigned_color(a["path"]), None if a.get("waiting") else ())
+                for i, a in enumerate(self.assignments)]
+        if rows != self._held:
+            self._held = rows
+            self.ui.set_alert_detail(rows)
 
     def report_held_buttons(self):
         """
@@ -254,16 +267,27 @@ class PlayersMixin:
         self.update_hints()
         self.confirm_player_number(instance_id, player)
 
-    def confirm_player_number(self, instance_id, count, sound=True, in_game=False):
+    def confirm_player_number(self, instance_id, count, sound=True, in_game=False, delay_ms=0):
         """
         Pulse the controller once per player number (P1 = 1 pulse, P2 = 2 ...),
         so whoever holds it knows their slot without looking at the screen.
-        Each pulse has a rising blip; the last one a small chime.
+        Each pulse has a rising blip; the last one a small chime. A new
+        number replaces the one still pulsing, after a pause that keeps the
+        two apart.
 
         Args:
             sound (bool):   False: only the rumble (another pad pulses the notes).
             in_game (bool): also while a game runs (the close menu's "where am I?").
+            delay_ms (int): start this much later (more presses may follow).
         """
+        period = RUMBLE_PULSE_MS + RUMBLE_GAP_MS
+        now = time.monotonic()
+        until, jobs = self._pulses.pop(instance_id, (0.0, ()))
+        if now < until:
+            for job in jobs:
+                self.root.after_cancel(job)
+            delay_ms = max(delay_ms, period)
+
         def pulse(n):
             if self.process and not in_game:
                 return
@@ -274,9 +298,8 @@ class PlayersMixin:
             if pad and self.rumble_enabled:
                 self.sdl.rumble(pad["ctrl"], RUMBLE_STRENGTH, RUMBLE_PULSE_MS)
 
-        period = RUMBLE_PULSE_MS + RUMBLE_GAP_MS
-        for n in range(count):
-            self.root.after(n * period, pulse, n + 1)
+        jobs = [self.root.after(delay_ms + n * period, pulse, n + 1) for n in range(count)]
+        self._pulses[instance_id] = (now + (delay_ms + count * period) / 1000, jobs)
 
     def where_am_i(self, instance_id):
         """
@@ -321,8 +344,7 @@ class PlayersMixin:
         count = len(self.assignments)
         avatars = [self.avatar_of(i) for i in range(count)]
         avatars[slot_idx], avatars[target] = avatars[target], avatars[slot_idx]
-        saved = list((self.emu.settings.state or {}).get("avatars") or [])
-        self.emu.settings.save_state(avatars=avatars + saved[count:])
+        self._store_avatars(avatars)
         seats = self.assignments
         seats[slot_idx], seats[target] = seats[target], seats[slot_idx]
         log("INFO", f"Player {slot_idx + 1} <-> Player {target + 1}",
@@ -336,12 +358,74 @@ class PlayersMixin:
         self.ui.show_toast(t("toast_swapped", a=min(slot_idx, target) + 1, b=max(slot_idx, target) + 1),
                            player_color(target))
         self._whoami_until[instance_id] = 0.0
-        self.confirm_player_number(instance_id, target + 1)
+        self.confirm_player_number(instance_id, target + 1, delay_ms=SEAT_PULSE_DELAY_MS)
         other = seats[slot_idx]
         if not other.get("waiting"):
             other_id = next((i for i, pad in self.pads.items() if pad["path"] == other["path"]), None)
             if other_id is not None:
-                self.confirm_player_number(other_id, slot_idx + 1, sound=False)
+                self.confirm_player_number(other_id, slot_idx + 1, sound=False, delay_ms=SEAT_PULSE_DELAY_MS)
+
+    # ------------------------------------------------------------------
+    # The players of the last game
+    # ------------------------------------------------------------------
+    def seats_to_keep(self):
+        """What restore_players() needs to seat the same players again."""
+        return [{"path": a["path"], "guid": a["guid"], "name": a["name"], "profile": a["profile_key"],
+                 "avatar": self.avatar_of(i)} for i, a in enumerate(self.assignments)]
+
+    def last_players(self):
+        """The seats of the last game, Player 1 first; [] when there are none."""
+        saved = (self.emu.settings.state or {}).get("last_players") or []
+        return [seat for seat in saved if isinstance(seat, dict)][:MAX_PLAYERS]
+
+    def can_restore_players(self):
+        """True when "same players" would seat more people than there are now."""
+        last = len(self.last_players())
+        return last >= 2 and len(self.assignments) < min(last, len(self.pads))
+
+    def restore_players(self):
+        """
+        R3 on the player screen: everyone back in their seat of the last
+        game, with their icon and button layout. Whoever joined already and
+        was not there keeps playing, after them.
+        """
+        last = self.last_players()
+        pads = [{**self.pads[i], "id": i} for i in self._pad_order]
+        seats = [(seat, pad) for seat, pad in zip(last, match_last_players(last, pads)) if pad]
+        if not seats:
+            self.sounds.play("back")
+            self.ui.show_toast(t("toast_same_none"), COLOR["TEXT_DIM"])
+            return
+        known = {pad["path"] for _, pad in seats}
+        others = [(a, self.avatar_of(i)) for i, a in enumerate(self.assignments) if a["path"] not in known]
+        assignments, avatars = [], []
+        for seat, pad in seats:
+            profile = seat.get("profile") if seat.get("profile") in self.profile_keys else self.default_profile
+            self.hid_profiles[pad["path"]] = profile
+            assignments.append({"path": pad["path"], "guid": pad["guid"], "name": pad["name"],
+                                "profile_key": profile, "is_editing": False})
+            avatars.append(seat.get("avatar"))
+        for assignment, avatar in others:
+            assignments.append(assignment)
+            avatars.append(avatar)
+        self.assignments = assignments[:MAX_PLAYERS]
+        self._store_avatars(avatars[:MAX_PLAYERS])
+        log("INFO", "Same players as last time", ", ".join(
+            f"P{i + 1} {a['name']} ({a['profile_key']})" for i, a in enumerate(self.assignments)))
+        self.refresh_grid()
+        self.update_hints()
+        for i, (_, pad) in enumerate(seats):
+            self.ui.flash_slot(i, pop=True)
+            self.ui.hop(i, delay_ms=160)
+            self.confirm_player_number(pad["id"], i + 1, sound=i == len(seats) - 1)
+        missing = len(last) - len(seats)
+        self.ui.show_toast(t("toast_same_missing", n=len(seats), missing=missing) if missing else
+                           t("toast_same_players", n=len(seats)), COLOR["WARN"] if missing else COLOR["OK"])
+
+    def _store_avatars(self, avatars):
+        """Save the players' avatars, keeping those of the numbers after them."""
+        saved = list((self.emu.settings.state or {}).get("avatars") or [])
+        self.emu.settings.save_state(avatars=avatars + saved[len(avatars):])
 
     def rumble_all(self, strength, duration_ms):
         if not self.rumble_enabled:
